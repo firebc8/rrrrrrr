@@ -1,0 +1,279 @@
+name: Gerar APK No Coin Bot
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Criar projeto Android
+        run: |
+          mkdir -p '.'
+          cat > 'settings.gradle' <<'NOCOIN_SOURCE_END'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+          rootProject.name = 'NoCoinBot'
+          include ':app'
+          NOCOIN_SOURCE_END
+          mkdir -p '.'
+          cat > 'build.gradle' <<'NOCOIN_SOURCE_END'
+          plugins { id 'com.android.application' version '8.7.3' apply false }
+          NOCOIN_SOURCE_END
+          mkdir -p 'app'
+          cat > 'app/build.gradle' <<'NOCOIN_SOURCE_END'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'br.com.nocoinbot'
+              compileSdk 35
+              defaultConfig { applicationId 'br.com.nocoinbot'; minSdk 30; targetSdk 35; versionCode 1; versionName '0.1-experimental' }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          NOCOIN_SOURCE_END
+          mkdir -p 'app/src/main'
+          cat > 'app/src/main/AndroidManifest.xml' <<'NOCOIN_SOURCE_END'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <queries><package android:name="com.kiloo.subwaysurf" /></queries>
+              <application android:theme="@android:style/Theme.Material.NoActionBar" android:label="No Coin Bot" android:allowBackup="false" android:supportsRtl="true">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+                  </activity>
+                  <service android:name=".BotService" android:label="No Coin Bot — controle de jogo" android:exported="true" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/bot_service"/>
+                  </service>
+              </application>
+          </manifest>
+          NOCOIN_SOURCE_END
+          mkdir -p 'app/src/main/java/br/com/nocoinbot'
+          cat > 'app/src/main/java/br/com/nocoinbot/BotService.java' <<'NOCOIN_SOURCE_END'
+          package br.com.nocoinbot;
+          
+          import android.accessibilityservice.AccessibilityService;
+          import android.accessibilityservice.GestureDescription;
+          import android.content.SharedPreferences;
+          import android.graphics.*;
+          import android.hardware.HardwareBuffer;
+          import android.os.*;
+          import android.view.*;
+          import android.view.accessibility.*;
+          import android.widget.*;
+          import java.util.concurrent.*;
+          
+          public class BotService extends AccessibilityService {
+              public static final String GAME="com.kiloo.subwaysurf";
+              public static volatile boolean connected=false;
+              private final Handler main=new Handler(Looper.getMainLooper());
+              private final ExecutorService worker=Executors.newSingleThreadExecutor();
+              private final Vision vision=new Vision();
+              private WindowManager wm;private LinearLayout panel;private TextView status;private Button toggle,laneButton;
+              private boolean running=false, inGame=false, pending=false, gestureBusy=false;
+              private int lane=1, epoch=0, failures=0;
+              private long lastGesture=0;
+              private float center=.5f,spread=1f;private boolean jump=true;
+              private final Runnable tick=this::capture;
+              private final Runnable watcher=new Runnable(){public void run(){refresh();main.postDelayed(this,400);}};
+              @Override protected void onServiceConnected(){super.onServiceConnected();connected=true;wm=(WindowManager)getSystemService(WINDOW_SERVICE);main.removeCallbacks(watcher);main.post(watcher);}
+              private boolean gameForeground(){
+                  PowerManager pm=(PowerManager)getSystemService(POWER_SERVICE);if(pm==null||!pm.isInteractive())return false;
+                  AccessibilityNodeInfo root=null;
+                  try{root=getRootInActiveWindow();return root!=null && GAME.contentEquals(root.getPackageName()==null?"":root.getPackageName());}
+                  catch(RuntimeException e){return false;}finally{if(root!=null)root.recycle();}
+              }
+              @Override public void onAccessibilityEvent(AccessibilityEvent event){if(event!=null)refresh();}
+              private void refresh(){boolean now=gameForeground();if(now==inGame)return;inGame=now;if(now)showPanel();else{stop("Pausado");hidePanel();}}
+              private int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
+              private void showPanel(){if(panel!=null)return;
+                  panel=new LinearLayout(this);panel.setOrientation(1);panel.setPadding(dp(4),dp(2),dp(4),dp(2));
+                  android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();bg.setColor(0xe6172028);bg.setCornerRadius(dp(8));panel.setBackground(bg);
+                  status=new TextView(this);status.setTextSize(11);status.setTextColor(0xffffdb69);status.setText("NO COIN • pronto");panel.addView(status);
+                  LinearLayout buttons=new LinearLayout(this);buttons.setOrientation(0);panel.addView(buttons);
+                  toggle=smallButton("LIGAR");laneButton=smallButton("CENTRO");buttons.addView(toggle);buttons.addView(laneButton);
+                  toggle.setOnClickListener(v->{if(running)stop("Parado");else startBot();});
+                  laneButton.setOnClickListener(v->{if(!running){lane=(lane+1)%3;updateLane();}});
+                  WindowManager.LayoutParams p=new WindowManager.LayoutParams(-2,-2,WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,PixelFormat.TRANSLUCENT);
+                  p.gravity=Gravity.TOP|Gravity.START;p.x=dp(6);p.y=dp(90);
+                  try{wm.addView(panel,p);}catch(RuntimeException e){panel=null;}
+                  updateLane();
+              }
+              private Button smallButton(String text){Button b=new Button(this);b.setText(text);b.setTextSize(10);b.setMinHeight(0);b.setMinimumHeight(0);b.setMinWidth(0);b.setMinimumWidth(0);b.setPadding(dp(7),0,dp(7),0);b.setLayoutParams(new LinearLayout.LayoutParams(-2,dp(36)));return b;}
+              private void updateLane(){if(laneButton!=null){laneButton.setText(new String[]{"ESQ","CENTRO","DIR"}[lane]);laneButton.setEnabled(!running);}}
+              private void hidePanel(){if(panel!=null){try{wm.removeView(panel);}catch(RuntimeException ignored){}panel=null;}status=null;toggle=null;laneButton=null;}
+              private void startBot(){if(!gameForeground())return;SharedPreferences pref=getSharedPreferences("bot",0);center=pref.getFloat("center",.5f);spread=pref.getFloat("spread",1f);jump=pref.getBoolean("jump",true);
+                  running=true;epoch++;failures=0;lastGesture=0;gestureBusy=false;toggle.setText("PARAR");updateLane();setStatus("Iniciando...");schedule(0);}
+              private void stop(String why){running=false;epoch++;main.removeCallbacks(tick);if(toggle!=null)toggle.setText("LIGAR");updateLane();setStatus(why);}
+              private void setStatus(String text){if(status!=null)status.setText("NO COIN • "+text);}
+              private void schedule(long delay){main.removeCallbacks(tick);if(running)main.postDelayed(tick,delay);}
+              private void capture(){if(!running)return;if(!gameForeground()){refresh();stop("Fora do jogo");return;}
+                  if(pending||gestureBusy){schedule(100);return;}final int token=epoch;final long begin=SystemClock.uptimeMillis();final float c=center,s=spread;pending=true;
+                  try{takeScreenshot(Display.DEFAULT_DISPLAY,worker,new TakeScreenshotCallback(){
+                      @Override public void onSuccess(ScreenshotResult shot){Vision.Result result=null;int width=0,height=0;HardwareBuffer buffer=shot.getHardwareBuffer();Bitmap hw=null,scaled=null,software=null;
+                          try{hw=Bitmap.wrapHardwareBuffer(buffer,shot.getColorSpace());if(hw!=null){width=hw.getWidth();height=hw.getHeight();if(height>width){software=hw.copy(Bitmap.Config.ARGB_8888,false);if(software!=null){scaled=Bitmap.createScaledBitmap(software,Vision.W,Vision.H,true);int[] pixels=new int[Vision.W*Vision.H];scaled.getPixels(pixels,0,Vision.W,0,0,Vision.W,Vision.H);result=vision.inspect(pixels,c,s);}}}}
+                          catch(RuntimeException ignored){}finally{if(software!=null&&software!=scaled&&software!=hw)software.recycle();if(scaled!=null&&scaled!=hw)scaled.recycle();if(hw!=null)hw.recycle();buffer.close();}
+                          final Vision.Result res=result;final int w=width,h=height;main.post(()->finish(token,begin,res,w,h));}
+                      @Override public void onFailure(int code){main.post(()->finish(token,begin,null,0,0));}
+                  });}catch(RuntimeException e){finish(token,begin,null,0,0);}}
+              private void finish(int token,long begin,Vision.Result r,int w,int h){pending=false;if(token!=epoch||!running){if(running)schedule(100);return;}if(!gameForeground()){stop("Fora do jogo");refresh();return;}
+                  if(r==null){failures++;if(failures>=5){stop("Falha na captura / tela vertical");return;}setStatus("Captura indisponível");schedule(550);return;}
+                  failures=0;Vision.Action action=Vision.choose(r,lane,jump);setStatus("Moedas detectadas: "+r.goldObjects+" / "+action.name());
+                  if(action!=Vision.Action.STAY && SystemClock.uptimeMillis()-lastGesture>=340) swipe(action,w,h,token);
+                  schedule(Math.max(35,365-(SystemClock.uptimeMillis()-begin)));}
+              private void swipe(Vision.Action action,int w,int h,int token){if(!running||!gameForeground())return;float x=w*.5f,y=h*.73f,dx=0,dy=0;
+                  if(action==Vision.Action.LEFT)dx=-w*.29f;else if(action==Vision.Action.RIGHT)dx=w*.29f;else if(action==Vision.Action.JUMP)dy=-h*.23f;else return;
+                  Path path=new Path();path.moveTo(x,y);path.lineTo(x+dx,y+dy);GestureDescription gesture=new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(path,0,85)).build();
+                  gestureBusy=true;lastGesture=SystemClock.uptimeMillis();boolean accepted=dispatchGesture(gesture,new GestureResultCallback(){@Override public void onCompleted(GestureDescription g){gestureBusy=false;if(token!=epoch||!running)return;if(action==Vision.Action.LEFT)lane=Math.max(0,lane-1);if(action==Vision.Action.RIGHT)lane=Math.min(2,lane+1);updateLane();}
+                      @Override public void onCancelled(GestureDescription g){gestureBusy=false;if(token==epoch&&running)stop("Gesto cancelado; ajuste a pista");}},main);
+                  if(!accepted){gestureBusy=false;stop("Gesto recusado");}}
+              @Override public void onInterrupt(){stop("Interrompido");}
+              @Override public void onDestroy(){connected=false;stop("Desligado");main.removeCallbacks(watcher);hidePanel();worker.shutdown();super.onDestroy();}
+          }
+          NOCOIN_SOURCE_END
+          mkdir -p 'app/src/main/java/br/com/nocoinbot'
+          cat > 'app/src/main/java/br/com/nocoinbot/MainActivity.java' <<'NOCOIN_SOURCE_END'
+          package br.com.nocoinbot;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.graphics.Color;
+          import android.view.ViewGroup;
+          import android.widget.*;
+          
+          public class MainActivity extends Activity {
+              private TextView status;
+              private SeekBar center,spread;
+              private Switch jump;
+              @Override public void onCreate(Bundle saved){super.onCreate(saved);
+                  ScrollView scroll=new ScrollView(this); LinearLayout box=new LinearLayout(this);box.setOrientation(1);box.setPadding(dp(24),dp(30),dp(24),dp(24));box.setBackgroundColor(0xff101820);scroll.addView(box);setContentView(scroll);
+                  label(box,"NO COIN / BOT",30,0xfff8d65b);label(box,"Piloto automático experimental",18,Color.WHITE);
+                  label(box,"Desvie das moedas e tente sobreviver o máximo possível. Abra o jogo, inicie uma corrida e só então ative o painel flutuante. Não é um mod do jogo.",16,0xffc6d2db);
+                  status=label(box,"",16,0xfff8d65b);
+                  button(box,"1. Ativar serviço de acessibilidade",()->startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                  button(box,"2. Abrir Subway Surfers",()->{Intent i=getPackageManager().getLaunchIntentForPackage(BotService.GAME);if(i!=null)startActivity(i);else Toast.makeText(this,"Instale o jogo oficial primeiro.",Toast.LENGTH_LONG).show();});
+                  label(box,"CALIBRAÇÃO",18,Color.WHITE);label(box,"Centro das pistas (padrão: 50%)",14,Color.LTGRAY);center=seek(box,20,getPreferences(0).getInt("center",10));
+                  label(box,"Largura das pistas (padrão: 100%)",14,Color.LTGRAY);spread=seek(box,60,getPreferences(0).getInt("spread",30));
+                  jump=new Switch(this);jump.setText("Tentar pular barreiras vermelhas baixas");jump.setTextColor(Color.WHITE);jump.setChecked(getPreferences(0).getBoolean("jump",true));box.addView(jump);
+                  button(box,"Salvar calibração",()->{getPreferences(0).edit().putInt("center",center.getProgress()).putInt("spread",spread.getProgress()).putBoolean("jump",jump.isChecked()).apply();getSharedPreferences("bot",0).edit().putFloat("center",.40f+center.getProgress()*.01f).putFloat("spread",.70f+spread.getProgress()*.01f).putBoolean("jump",jump.isChecked()).apply();Toast.makeText(this,"Calibração salva.",Toast.LENGTH_SHORT).show();});
+                  label(box,"Privacidade: o bot analisa quadros temporários em memória e não tem permissão de internet. Não envia gestos fora do jogo. Use PARAR ou desative o serviço quando terminar.",14,0xffc6d2db);
+                  label(box,"A detecção por cores não reconhece todos os obstáculos e pode pegar moedas. Teste antes da live; não há reinício automático ou leitura do placar nesta versão.",14,0xffc6d2db);
+              }
+              @Override protected void onResume(){super.onResume();if(status!=null)status.setText(BotService.connected?"Serviço conectado":"Serviço desligado");}
+              int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
+              TextView label(LinearLayout box,String text,int size,int color){TextView t=new TextView(this);t.setText(text);t.setTextSize(size);t.setTextColor(color);t.setPadding(0,dp(8),0,dp(8));box.addView(t);return t;}
+              void button(LinearLayout box,String text,Runnable action){Button b=new Button(this);b.setText(text);b.setAllCaps(false);b.setOnClickListener(v->action.run());box.addView(b,new LinearLayout.LayoutParams(-1,-2));}
+              SeekBar seek(LinearLayout box,int max,int value){SeekBar s=new SeekBar(this);s.setMax(max);s.setProgress(value);box.addView(s,new LinearLayout.LayoutParams(-1,-2));return s;}
+          }
+          NOCOIN_SOURCE_END
+          mkdir -p 'app/src/main/java/br/com/nocoinbot'
+          cat > 'app/src/main/java/br/com/nocoinbot/Vision.java' <<'NOCOIN_SOURCE_END'
+          package br.com.nocoinbot;
+          
+          /** Lightweight pixel heuristic. No trained model; all coordinates are normalized. */
+          public final class Vision {
+              public static final int W=240, H=426;
+              public enum Action { LEFT, RIGHT, JUMP, STAY }
+              public static final class Result {
+                  public final float[] coin=new float[3], obstacle=new float[3], lowBarrier=new float[3];
+                  public int goldObjects, redObjects;
+              }
+              private final byte[] mask=new byte[W*H];
+              private final int[] queue=new int[W*H];
+              private final boolean[] seen=new boolean[W*H];
+              public static float laneSpacing(float y) { return Math.max(.055f, Math.min(.31f,.055f + (y-.30f)*.50f)); }
+              public static int laneAt(float x,float y,float center,float spread) {
+                  float step=laneSpacing(y)*spread;
+                  int lane=Math.round((x-center)/step)+1;
+                  return lane>=0 && lane<=2 && Math.abs(x-(center+(lane-1)*step))<=step*.55f?lane:-1;
+              }
+              public Result inspect(int[] pixels,float center,float spread) {
+                  if(pixels.length!=W*H) throw new IllegalArgumentException("frame size");
+                  java.util.Arrays.fill(mask,(byte)0); java.util.Arrays.fill(seen,false);
+                  Result out=new Result();
+                  // Exclude HUD, sky and most of the player sprite.
+                  for(int y=(int)(H*.30f);y<(int)(H*.82f);y++) for(int x=(int)(W*.05f);x<(int)(W*.95f);x++) {
+                      int c=pixels[y*W+x],r=(c>>16)&255,g=(c>>8)&255,b=c&255;
+                      if(r>=155 && g>=95 && r>=g*.91f && g>=r*.46f && b<=g*.65f && r-b>=75) mask[y*W+x]=1;
+                      else if(r>=115 && r>g*1.48f && r>b*1.30f && r-g>=55) mask[y*W+x]=2;
+                  }
+                  for(int i=0;i<mask.length;i++) {
+                      byte kind=mask[i]; if(kind==0 || seen[i]) continue;
+                      int head=0,tail=1; queue[0]=i; seen[i]=true;
+                      int minX=W,maxX=0,minY=H,maxY=0; long sx=0,sy=0;
+                      while(head<tail) {
+                          int p=queue[head++],x=p%W,y=p/W;
+                          minX=Math.min(minX,x);maxX=Math.max(maxX,x);minY=Math.min(minY,y);maxY=Math.max(maxY,y);sx+=x;sy+=y;
+                          if(x>0) tail=add(p-1,kind,tail);if(x<W-1)tail=add(p+1,kind,tail);
+                          if(y>0)tail=add(p-W,kind,tail);if(y<H-1)tail=add(p+W,kind,tail);
+                      }
+                      int bw=maxX-minX+1,bh=maxY-minY+1;
+                      float y=(kind==1?(float)sy/tail:maxY)/(float)H,x=(float)sx/tail/W;
+                      float fill=tail/(float)(bw*bh), proximity=Math.max(0,Math.min(1,(y-.30f)/.50f));
+                      if(kind==1) {
+                          if(tail<5 || bw<2 || bh<3 || bw>W*.20f || bh>H*.19f || bw>bh*2.0f || fill<.20f) continue;
+                          int lane=laneAt(x,y,center,spread);if(lane<0) continue;
+                          // Prefer early lateral evasion instead of reacting only at pickup distance.
+                          out.coin[lane]=Math.max(out.coin[lane],.22f+.78f*proximity);out.goldObjects++;
+                      } else {
+                          if(tail<18 || bw<5 || bh<3 || fill<.12f || y>.80f && bw<W*.12f) continue;
+                          float step=laneSpacing(y)*spread;
+                          for(int lane=0;lane<3;lane++) {
+                              float cx=center+(lane-1)*step;
+                              if(cx<minX/(float)W-step*.18f || cx>maxX/(float)W+step*.18f) continue;
+                              float risk=.20f+.80f*proximity;
+                              out.obstacle[lane]=Math.max(out.obstacle[lane],risk);
+                              // Only low, wide red shapes are considered possible jumpable barriers.
+                              if(bw>bh*2.4f && bh<H*.085f)out.lowBarrier[lane]=Math.max(out.lowBarrier[lane],risk);
+                          }
+                          out.redObjects++;
+                      }
+                  }
+                  return out;
+              }
+              private int add(int n,byte k,int t) { if(!seen[n] && mask[n]==k){seen[n]=true;queue[t++]=n;}return t; }
+              static float cost(Result r,int i) { return 5.5f*r.coin[i]+4.5f*r.obstacle[i]; }
+              public static Action choose(Result r,int lane,boolean jump) {
+                  if(lane<0||lane>2) return Action.STAY;
+                  float current=cost(r,lane);
+                  if(current<.95f) return Action.STAY;
+                  int best=lane;float bestCost=current;
+                  for(int other=Math.max(0,lane-1);other<=Math.min(2,lane+1);other++) {
+                      if(other==lane)continue;
+                      float candidate=cost(r,other)+.55f;
+                      // A lane change should also avoid a coin in the destination corridor.
+                      if(r.coin[other]>.60f)candidate+=1.8f;
+                      if(candidate<bestCost){best=other;bestCost=candidate;}
+                  }
+                  if(best<lane)return Action.LEFT;if(best>lane)return Action.RIGHT;
+                  if(jump && r.coin[lane]<.18f && r.lowBarrier[lane]>.64f && r.obstacle[lane]<=r.lowBarrier[lane]+.08f)return Action.JUMP;
+                  return Action.STAY;
+              }
+          }
+          NOCOIN_SOURCE_END
+          mkdir -p 'app/src/main/res/values'
+          cat > 'app/src/main/res/values/strings.xml' <<'NOCOIN_SOURCE_END'
+          <resources><string name="service_description">Lê imagens temporárias da tela e envia gestos somente durante o Subway Surfers, quando você ativa o bot. Nenhuma imagem é salva ou enviada. Pare pelo painel flutuante ou desative o serviço em Acessibilidade.</string></resources>
+          NOCOIN_SOURCE_END
+          mkdir -p 'app/src/main/res/xml'
+          cat > 'app/src/main/res/xml/bot_service.xml' <<'NOCOIN_SOURCE_END'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowsChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagRetrieveInteractiveWindows"
+              android:canRetrieveWindowContent="true"
+              android:canPerformGestures="true"
+              android:canTakeScreenshot="true"
+              android:notificationTimeout="50"
+              android:description="@string/service_description" />
+          NOCOIN_SOURCE_END
+      - run: gradle :app:assembleDebug
+      - run: cp app/build/outputs/apk/debug/app-debug.apk NoCoinBot.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NoCoinBot-APK
+          path: NoCoinBot.apk
